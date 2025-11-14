@@ -73,9 +73,44 @@ elif CLUSTER_TYPE == 'LocalCluster':
     client = Client(cluster)
 
 elif CLUSTER_TYPE.startswith('scheduler'):
-    client = Client(CLUSTER_TYPE)
+    import time
+    max_retries = 5
+    retry_delay = 2
+
+    for attempt in range(max_retries):
+        try:
+            print(f"Attempting to connect to Dask scheduler at {CLUSTER_TYPE} (attempt {attempt + 1}/{max_retries})...")
+            client = Client(CLUSTER_TYPE, timeout='10s')
+            print(f"✓ Connected to Dask scheduler")
+
+            # Wait for at least 1 worker to be available
+            print("Waiting for Dask workers to be available...")
+            workers_available = False
+            for wait_attempt in range(30):  # Wait up to 60 seconds
+                workers = client.scheduler_info().get('workers', {})
+                if len(workers) > 0:
+                    print(f"✓ {len(workers)} Dask worker(s) available")
+                    workers_available = True
+                    break
+                print(f"  No workers yet, waiting... ({wait_attempt + 1}/30)")
+                time.sleep(2)
+
+            if not workers_available:
+                print("WARNING: No Dask workers available yet. Proceeding without persistence.")
+                PERSIST_DATA = False
+
+            break  # Successfully connected
+        except Exception as e:
+            print(f"✗ Failed to connect to Dask scheduler: {e}")
+            if attempt < max_retries - 1:
+                print(f"  Retrying in {retry_delay} seconds...")
+                time.sleep(retry_delay)
+                retry_delay *= 2  # Exponential backoff
+            else:
+                print("✗ Could not connect to Dask scheduler after all retries")
+                raise RuntimeError(f"Failed to connect to Dask scheduler at {CLUSTER_TYPE}")
 else:
-    raise "Unknown cluster type"
+    raise RuntimeError("Unknown cluster type")
 
 # Try and download the files from Stratus if they don't exist
 # Skip if they do
@@ -141,13 +176,24 @@ print(f"✓ Dataset transformed")
 
 # DON'T persist yet - keep lazy until we know it works
 if PERSIST_DATA:
-    print("Persisting mean dataset to workers...")
-    print(f"  Current memory usage: {sum(w['memory'] for w in client.scheduler_info()['workers'].values()) / 1e9:.2f} GB")
-    ds = ds.persist()
-    # Wait for persist to complete
-    import dask
-    dask.distributed.wait(ds)
-    print(f"✓ Persisted. New memory usage: {sum(w['memory'] for w in client.scheduler_info()['workers'].values()) / 1e9:.2f} GB")
+    try:
+        print("Persisting mean dataset to workers...")
+        workers_info = client.scheduler_info()['workers']
+        if workers_info:
+            print(f"  Current memory usage: {sum(w['memory'] for w in workers_info.values()) / 1e9:.2f} GB")
+        ds = ds.persist()
+        # Wait for persist to complete with timeout
+        import dask
+        print("  Waiting for persistence to complete...")
+        dask.distributed.wait(ds, timeout=120)  # 2 minute timeout
+        workers_info = client.scheduler_info()['workers']
+        if workers_info:
+            print(f"✓ Persisted. New memory usage: {sum(w['memory'] for w in workers_info.values()) / 1e9:.2f} GB")
+        else:
+            print("✓ Persisted (worker memory info unavailable)")
+    except Exception as e:
+        print(f"⚠ Warning: Failed to persist mean dataset: {e}")
+        print("  Continuing with lazy loading (data will be computed on-demand)")
 
 # ============= SECOND DATASET (std_dev) =============
 print("=" * 60)
@@ -178,11 +224,22 @@ std_ds = std_ds.rename({k:f"{std_ds[k].attrs['long_name']} ({std_ds[k].attrs.get
 print(f"✓ Dataset transformed")
 
 if PERSIST_DATA:
-    print("Persisting std_dev dataset to workers...")
-    print(f"  Current memory usage: {sum(w['memory'] for w in client.scheduler_info()['workers'].values()) / 1e9:.2f} GB")
-    std_ds = std_ds.persist()
-    dask.distributed.wait(std_ds)
-    print(f"✓ Persisted. New memory usage: {sum(w['memory'] for w in client.scheduler_info()['workers'].values()) / 1e9:.2f} GB")
+    try:
+        print("Persisting std_dev dataset to workers...")
+        workers_info = client.scheduler_info()['workers']
+        if workers_info:
+            print(f"  Current memory usage: {sum(w['memory'] for w in workers_info.values()) / 1e9:.2f} GB")
+        std_ds = std_ds.persist()
+        print("  Waiting for persistence to complete...")
+        dask.distributed.wait(std_ds, timeout=120)  # 2 minute timeout
+        workers_info = client.scheduler_info()['workers']
+        if workers_info:
+            print(f"✓ Persisted. New memory usage: {sum(w['memory'] for w in workers_info.values()) / 1e9:.2f} GB")
+        else:
+            print("✓ Persisted (worker memory info unavailable)")
+    except Exception as e:
+        print(f"⚠ Warning: Failed to persist std_dev dataset: {e}")
+        print("  Continuing with lazy loading (data will be computed on-demand)")
 
 print("=" * 60)
 print("Both datasets loaded successfully!")
